@@ -8,6 +8,7 @@ audiobooks/audio
 requrement_xtts_worker.txt
 
 *.db
+.cache/
 audiobooks/output/
 characters/
 audiobooks/

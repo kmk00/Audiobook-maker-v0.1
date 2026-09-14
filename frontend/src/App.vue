@@ -8,6 +8,16 @@
         <router-link to="/davinci" class="nav-btn">DAVINCI RESOLVE</router-link>
       </div>
       <div class="v-line"></div>
+      <div class="nav-right">
+        <button
+          v-for="mode in modes"
+          :key="mode.key"
+          :class="['nav-btn', { active: generateStore.currentMode === mode.key }]"
+          @click="selectMode(mode.key)"
+        >
+          {{ mode.label }}
+        </button>
+      </div>
     </header>
 
     <main class="main-content">
@@ -15,6 +25,27 @@
     </main>
   </div>
 </template>
+
+<script setup>
+import { useRouter } from "vue-router";
+import { useGenerateStore } from "./stores/generateStore";
+
+const router = useRouter();
+const generateStore = useGenerateStore();
+
+const modes = [
+  { key: "builder", label: "BUILDER" },
+  { key: "longtext", label: "LONG TEXT" },
+  { key: "rezero", label: "RE:ZERO MODE" },
+  { key: "manga-dubbing", label: "DUBBING" },
+  { key: "multifiles", label: "MULTI-FILES" },
+];
+
+const selectMode = (mode) => {
+  generateStore.setMode(mode);
+  router.push("/");
+};
+</script>
 
 <style>
 @font-face {
@@ -90,6 +121,7 @@ button {
   color: var(--border-color);
   font-weight: bold;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .v-line {
@@ -101,11 +133,14 @@ button {
 
 .nav-left {
   display: flex;
+  gap: 10px;
 }
 
 .nav-right {
   display: flex;
   justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .space-r {
@@ -114,6 +149,12 @@ button {
 
 .nav-btn.router-link-active {
   background-color: #fff;
+}
+
+.nav-btn.active {
+  background-color: #fff;
+  border-color: var(--col-orange);
+  color: var(--col-orange);
 }
 
 .main-content {

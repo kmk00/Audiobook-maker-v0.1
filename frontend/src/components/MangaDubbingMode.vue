@@ -273,6 +273,7 @@ const generateAudioForPage = async (pageIndex) => {
 
   const payload = {
     mode: "manga",
+    language: ocrLanguage.value,
     page_id: page.id,
     blocks: validBlocks.map((block) => ({
       character_id: block.characterId,

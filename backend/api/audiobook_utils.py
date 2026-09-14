@@ -36,11 +36,11 @@ def get_easyocr_en():
     return easyocr_reader_en
 
 def get_easyocr_ja():
-    global easyocr_reader_ja
+    global easyocr_reader_jp
     if easyocr_reader_jp is None:
-        print("Ładowanie modelu EasyOCR (Detektor)...")
-        easyocr_reader_ja = easyocr.Reader(['ja', 'en'], gpu=True)
-    return easyocr_reader_ja
+        print("Ładowanie modelu EasyOCR (Japoński)...")
+        easyocr_reader_jp = easyocr.Reader(['ja', 'en'], gpu=True)
+    return easyocr_reader_jp
 
 def get_manga_ocr():
     global manga_ocr_model

@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted } from "vue";
 import { useCharacterStore } from "../stores/characterStore";
+import { useGenerateStore } from "../stores/generateStore";
 import { createToaster } from "@meforma/vue-toaster";
 import BuilderMode from "../components/BuilderMode.vue";
 import LongTextMode from "../components/LongTextMode.vue";
@@ -9,13 +10,13 @@ import MangaDubbingMode from "../components/MangaDubbingMode.vue";
 import MultiFilesMode from "../components/MultiFilesMode.vue";
 
 const characterStore = useCharacterStore();
+const generateStore = useGenerateStore();
 
 const searchQuery = ref("");
 const isSearchOpen = ref(false);
 const activeCharacter = ref(null);
 const hoveredCharacter = ref(null);
 const selectedTags = ref([]);
-const currentMode = ref("builder");
 const isDeleteMode = ref(false);
 const isEditMode = ref(false);
 const editingCharacter = ref(null);
@@ -383,58 +384,24 @@ const displayCharacterName = computed(() => {
     </aside>
 
     <section class="editor-section">
-      <div class="sub-nav">
-        <div>
-          <button
-            :class="['nav-btn', { active: currentMode === 'builder' }]"
-            @click="currentMode = 'builder'"
-          >
-            BUILDER
-          </button>
-          <button
-            :class="['nav-btn', { active: currentMode === 'longtext' }]"
-            @click="currentMode = 'longtext'"
-          >
-            LONG TEXT
-          </button>
-          <button
-            :class="['nav-btn', { active: currentMode === 'rezero' }]"
-            @click="currentMode = 'rezero'"
-          >
-            RE:ZERO MODE
-          </button>
-          <button
-            :class="['nav-btn', { active: currentMode === 'manga-dubbing' }]"
-            @click="currentMode = 'manga-dubbing'"
-          >
-            DUBBING
-          </button>
-          <button
-            :class="['nav-btn', { active: currentMode === 'multifiles' }]"
-            @click="currentMode = 'multifiles'"
-          >
-            MULTI-FILES
-          </button>
-        </div>
-      </div>
       <BuilderMode
-        v-if="currentMode === 'builder'"
+        v-if="generateStore.currentMode === 'builder'"
         :activeCharacter="activeCharacter"
       />
       <LongTextMode
-        v-else-if="currentMode === 'longtext'"
+        v-else-if="generateStore.currentMode === 'longtext'"
         :activeCharacter="activeCharacter"
       />
       <ReZeroMode
-        v-else-if="currentMode === 'rezero'"
+        v-else-if="generateStore.currentMode === 'rezero'"
         :activeCharacter="activeCharacter"
       />
       <MangaDubbingMode
-        v-else-if="currentMode === 'manga-dubbing'"
+        v-else-if="generateStore.currentMode === 'manga-dubbing'"
         :activeCharacter="activeCharacter"
       />
       <MultiFilesMode
-        v-else-if="currentMode === 'multifiles'"
+        v-else-if="generateStore.currentMode === 'multifiles'"
         :activeCharacter="activeCharacter"
       />
     </section>
@@ -739,25 +706,6 @@ const displayCharacterName = computed(() => {
   flex: 1;
   display: flex;
   flex-direction: column;
-}
-
-.sub-nav {
-  display: flex;
-  padding: 20px;
-  gap: 10px;
-  justify-content: space-between;
-}
-
-.nav-btn {
-  padding: 5px 15px;
-  border: 2px solid var(--col-brown);
-  background-color: var(--col-light);
-  font-family: var(--font-bitroad);
-  font-weight: bold;
-  cursor: pointer;
-}
-.nav-btn.active {
-  background-color: var(--col-lbrown);
 }
 
 .sidebar-actions {

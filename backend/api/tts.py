@@ -38,6 +38,7 @@ class AudiobookPayload(BaseModel):
     mode: str
     generate_timeline: bool = True
     blocks: List[AudiobookBlock]
+    language: Optional[str] = None
     
     
     
@@ -61,6 +62,26 @@ TTS_WORKER_UNLOAD_URLS = {
 }
 
 WHISPER_UNLOAD_URL = "http://worker-whisper:8000/unload"
+
+# Nazwy języków (z UI postaci) -> kody ISO, których oczekuje Whisper.
+LANG_CODE_ALIASES = {
+    "english": "en", "japanese": "ja", "polish": "pl", "chinese": "zh",
+    "korean": "ko", "german": "de", "french": "fr", "spanish": "es",
+    "italian": "it", "portuguese": "pt", "russian": "ru", "ukrainian": "uk",
+}
+
+def _whisper_language(char_lang: Optional[str], page_lang: Optional[str]) -> str:
+    """Ustala kod języka dla Whispera. Priorytet: język postaci, potem strony/OCR."""
+    for value in (char_lang, page_lang):
+        if not value:
+            continue
+        code = value.strip().lower()
+        if len(code) == 2 and code.isalpha():
+            return code
+        mapped = LANG_CODE_ALIASES.get(code)
+        if mapped:
+            return mapped
+    return "en"
 
 def _unload_url(url: str, label: str):
     """Zwalnia model z VRAM danego workera (leniwe ładowanie odbuduje go przy następnym żądaniu)."""
@@ -223,25 +244,27 @@ def start_audiobook_generation(
     prepared_tasks = []
     for task in tasks:
         char_id = task["char_id"]
-        
+
         if char_id is not None:
             character: Any = db.query(models.Character).filter(models.Character.id == char_id).first()
-            if not character: continue 
-                
+            if not character: continue
+
             provider = task["provider"]
             voice_path = character.voice_path
             voice_prompt = character.voice_prompt
-            
+
             options_dict = character.provider_options or {}
             if not isinstance(options_dict, dict): options_dict = {}
             options_dict = dict(options_dict)
             if character.language and "language" not in options_dict:
                 options_dict["language"] = character.language
+            whisper_lang = _whisper_language(character.language, payload.language)
         else:
             provider = "omnivoice"
             voice_path = None
             voice_prompt = None
             options_dict = {}
+            whisper_lang = _whisper_language(None, payload.language)
 
         if task.get("direction"):
             options_dict["direction"] = task["direction"]
@@ -255,6 +278,7 @@ def start_audiobook_generation(
             "voice_prompt": voice_prompt,
             "options": options_dict,
             "text": task["text"],
+            "language": whisper_lang,
             "character_id": char_id,
             "character_name": character.name if char_id is not None else None,
             "avatar_path": (
@@ -341,7 +365,7 @@ def process_audiobook_task(task_id: str, prepared_tasks: list, generate_timeline
                 chunk_duration = get_audio_duration_seconds(phys_path)
 
                 try:
-                    whisper_words = transcribe_chunk_words(phys_path, language="en")
+                    whisper_words = transcribe_chunk_words(phys_path, language=task_data["language"])
                 except Exception as whisper_err:
                     print(f"[audiobook] Whisper nie powiódł się dla {phys_path}: {whisper_err}")
                     whisper_words = []

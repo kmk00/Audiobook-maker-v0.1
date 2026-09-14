@@ -86,13 +86,58 @@ def transcribe_chunk_words(audio_path: str, language: str = "en") -> List[Dict]:
         return []
 
 
+# Znaki końca zdania charakterystyczne dla japońskiego — kończą zdanie nawet
+# bez odstępu po nich.
+_JA_SENTENCE_END = "。！？｡‼⁇"
+# Znaki zamykające (cudzysłowy / nawiasy), które doklejamy do kończącej
+# interpunkcji, żeby nie odcinać "Hello." od cudzysłowu itp.
+_CLOSERS = r"""」』）】〕〉》"'”’›»"""
+
+
 def split_into_sentences(text: str) -> List[str]:
     """
     Dzieli tekst na zdania. Używane TYLKO do napisów (nie do generowania TTS —
     to zostaje bez zmian, jak w Twoim split_into_chunks).
+
+    Obsługuje zarówno angielski (kropka/wykrzyknik/pytajnik + odstęp), jak
+    i japoński, gdzie znaki 。！？｡‼⁇ kończą zdanie nawet bez spacji.
     """
-    sentences = re.split(r'(?<=[.!?…])\s+', text.strip())
-    return [s.strip() for s in sentences if s.strip()]
+    text = text.strip()
+    if not text:
+        return []
+
+    # Japońskie znaki końca zdania (oraz "!" i "?") kończą zdanie zawsze,
+    # nawet jeśli po nich nie ma odstępu.
+    text = re.sub(rf"([{re.escape(_JA_SENTENCE_END)}!?][{_CLOSERS}]*)", "\\g<1>\x00", text)
+
+    # Angielska kropka i wielokropek — tylko gdy po nich odstęp lub koniec
+    # tekstu (chroni "Mr.", "Dr.", "e.g." itd. przed rozbiciem w zdaniu).
+    text = re.sub(rf"([.!…][{_CLOSERS}]*)(?=\s|$)", "\\g<1>\x00", text)
+
+    return [s.strip() for s in text.split("\x00") if s.strip()]
+
+
+def _is_cjk(text: str) -> bool:
+    """Czy tekst zawiera znaki CJK (japoński / chiński / koreański)."""
+    return any(
+        '\u3040' <= ch <= '\u30ff' or
+        '\u3400' <= ch <= '\u9fff' or
+        '\uac00' <= ch <= '\ud7af'
+        for ch in text
+    )
+
+
+def _tokenize_for_alignment(text: str) -> List[str]:
+    """
+    Dzieli tekst na „słowa" do porównania z transkrypcją Whispera.
+
+    Dla tekstów CJK (japoński/chiński) bierzemy pojedyncze znaki — Whisper
+    zwraca dla nich krótkie tokeny (1-3 znaki), a spacje zwykle nie występują.
+    Dla alfabetów łacińskich zostaje zwykły podział po spacjach.
+    """
+    if _is_cjk(text):
+        return [ch for ch in text if not ch.isspace()]
+    return text.split()
 
 
 def _normalize_word(w: str) -> str:
@@ -131,11 +176,23 @@ def align_sentences_to_timestamps(
     ref_words = []
     ref_word_to_sentence = []
     for s_idx, sentence in enumerate(sentences):
-        for w in sentence.split():
+        for w in _tokenize_for_alignment(sentence):
             ref_words.append(_normalize_word(w))
             ref_word_to_sentence.append(s_idx)
 
-    hyp_words = [_normalize_word(w["word"]) for w in whisper_words]
+    hyp_words = []
+    hyp_word_index = []  # indeks w whisper_words dla każdego elementu hyp_words
+    for wi, w in enumerate(whisper_words):
+        word = w["word"]
+        # Dla CJK rozbijamy słowa Whispera na pojedyncze znaki, żeby dało się
+        # je dopasować do referencji (oryginał japoński nie ma spacji).
+        if _is_cjk(word):
+            for ch in word:
+                hyp_words.append(_normalize_word(ch))
+                hyp_word_index.append(wi)
+        else:
+            hyp_words.append(_normalize_word(word))
+            hyp_word_index.append(wi)
 
     matcher = difflib.SequenceMatcher(a=ref_words, b=hyp_words, autojunk=False)
     ref_to_hyp = {}
@@ -146,8 +203,8 @@ def align_sentences_to_timestamps(
     sentence_times: Dict[int, list] = {}
     for ref_idx, hyp_idx in ref_to_hyp.items():
         s_idx = ref_word_to_sentence[ref_idx]
-        t_start = whisper_words[hyp_idx]["start"]
-        t_end = whisper_words[hyp_idx]["end"]
+        t_start = whisper_words[hyp_word_index[hyp_idx]]["start"]
+        t_end = whisper_words[hyp_word_index[hyp_idx]]["end"]
         if s_idx not in sentence_times:
             sentence_times[s_idx] = [t_start, t_end]
         else:
