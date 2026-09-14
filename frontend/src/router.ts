@@ -3,6 +3,7 @@ import GenerateView from "./views/GenerateView.vue";
 import CharactersView from "./views/CharacterView.vue";
 import TranslateView from "./views/TranslateView.vue";
 import DaVinciView from "./views/DaVinciView.vue";
+import AudiobooksView from "./views/AudiobooksView.vue";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -26,6 +27,11 @@ const router = createRouter({
       path: "/davinci",
       name: "davinci",
       component: DaVinciView,
+    },
+    {
+      path: "/audiobooks",
+      name: "audiobooks",
+      component: AudiobooksView,
     },
   ],
 });

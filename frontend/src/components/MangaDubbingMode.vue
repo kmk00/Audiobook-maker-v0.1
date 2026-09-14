@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from "vue";
+import { ref, onBeforeUnmount } from "vue";
 import { createToaster } from "@meforma/vue-toaster";
 import LoadingOverlay from "./LoadingOverlay.vue";
 import draggable from "vuedraggable";
@@ -15,23 +15,79 @@ const loadingText = ref("");
 const ocrLanguage = ref("ja");
 const pages = ref([]);
 const isDragging = ref(false);
+const isBulkRunning = ref(false);
 
-const handleFileUpload = (event) => {
+// --- PODGLĄD OBRAZÓW (w tym LONG STRIP) ---
+const STATUS_LABELS = {
+  idle: "Gotowa",
+  loading: "Wczytywanie",
+  detecting: "Detekcja",
+  review_boxes: "Edytuj ramki",
+  transcribing: "Odczytywanie",
+  ready: "Do dubbingu",
+  generating: "Generowanie",
+  done: "Ukończona",
+  error: "Błąd",
+};
+
+const statusLabel = (s) => STATUS_LABELS[s] || s;
+
+const sortBlocksByPosition = (blocks) => {
+  return [...blocks].sort((a, b) => {
+    if (a.box.y !== b.box.y) return a.box.y - b.box.y;
+    return a.box.x - b.box.x;
+  });
+};
+
+const loadImage = (url) =>
+  new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Błąd dekodowania obrazu"));
+    img.src = url;
+  });
+
+const preparePagePreview = async (page) => {
+  const objectUrl = URL.createObjectURL(page.file);
+  try {
+    const img = await loadImage(objectUrl);
+    page.info = `${img.naturalWidth} × ${img.naturalHeight}`;
+    page.url = objectUrl;
+    page.status = "idle";
+  } catch (error) {
+    URL.revokeObjectURL(objectUrl);
+    page.status = "error";
+    page.error =
+      "Nie udało się wczytać obrazu. Sprawdź, czy plik nie jest uszkodzony i czy format jest obsługiwany przez przeglądarkę.";
+  }
+};
+
+const handleFileUpload = async (event) => {
   const files = event.target.files;
   if (!files.length) return;
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
-    pages.value.push({
+    const page = {
       id: Date.now() + Math.random(),
       file: file,
-      url: URL.createObjectURL(file),
+      url: null,
       blocks: [],
       audioUrl: null,
-      status: "idle",
-    });
+      status: "loading",
+      info: "",
+      error: null,
+    };
+    pages.value.push(page);
+    await preparePagePreview(page);
   }
   event.target.value = "";
+};
+
+const removePage = (pageIdx) => {
+  const page = pages.value[pageIdx];
+  if (page && page.url) URL.revokeObjectURL(page.url);
+  pages.value.splice(pageIdx, 1);
 };
 
 // --- ETAP 1: DETEKCJA DYMKÓW ---
@@ -57,14 +113,16 @@ const detectBubbles = async (pageIndex) => {
     if (!response.ok) throw new Error("Błąd podczas detekcji dymków.");
     const data = await response.json();
 
-    page.blocks = data.blocks.map((b) => ({
-      id: b.id,
-      box: b.box,
-      text: "",
-      characterId: null,
-      characterName: "Nieprzypisany",
-      avatar: null,
-    }));
+    page.blocks = sortBlocksByPosition(
+      data.blocks.map((b) => ({
+        id: b.id,
+        box: b.box,
+        text: "",
+        characterId: null,
+        characterName: "Nieprzypisany",
+        avatar: null,
+      })),
+    );
 
     page.status = "review_boxes";
     toaster.success("Znaleziono dymki! Sprawdź je na obrazku po prawej.");
@@ -129,8 +187,89 @@ const stopDraw = (page) => {
       characterName: "Nieprzypisany",
       avatar: null,
     });
+    page.blocks = sortBlocksByPosition(page.blocks);
   }
   tempBox.value = null;
+};
+
+// --- ZMIANA ROZMIARU RAMEK (także tych z detekcji AI) ---
+const resizeState = ref(null);
+
+const startResize = (e, pageIndex, blockId) => {
+  e.stopPropagation();
+  e.preventDefault();
+  const wrapper = e.currentTarget.closest(".image-wrapper");
+  const block = pages.value[pageIndex].blocks.find((b) => b.id === blockId);
+  if (!wrapper || !block) return;
+  resizeState.value = {
+    pageIndex,
+    blockId,
+    startX: e.clientX,
+    startY: e.clientY,
+    startBox: { ...block.box },
+    wrapper,
+  };
+  window.addEventListener("mousemove", onResizeMove);
+  window.addEventListener("mouseup", onResizeEnd);
+};
+
+const onResizeMove = (e) => {
+  const rs = resizeState.value;
+  if (!rs) return;
+  const rect = rs.wrapper.getBoundingClientRect();
+  const dx = ((e.clientX - rs.startX) / rect.width) * 100;
+  const dy = ((e.clientY - rs.startY) / rect.height) * 100;
+  const maxW = 100 - rs.startBox.x;
+  const maxH = 100 - rs.startBox.y;
+  const block = pages.value[rs.pageIndex].blocks.find((b) => b.id === rs.blockId);
+  if (!block) return;
+  block.box.width = Math.min(maxW, Math.max(2, rs.startBox.width + dx));
+  block.box.height = Math.min(maxH, Math.max(2, rs.startBox.height + dy));
+};
+
+const onResizeEnd = () => {
+  resizeState.value = null;
+  window.removeEventListener("mousemove", onResizeMove);
+  window.removeEventListener("mouseup", onResizeEnd);
+};
+
+// --- PRZESUWANIE RAMEK ---
+const moveState = ref(null);
+
+const startMove = (e, pageIndex, blockId) => {
+  e.stopPropagation();
+  e.preventDefault();
+  const wrapper = e.currentTarget.closest(".image-wrapper");
+  const block = pages.value[pageIndex].blocks.find((b) => b.id === blockId);
+  if (!wrapper || !block) return;
+  moveState.value = {
+    pageIndex,
+    blockId,
+    startX: e.clientX,
+    startY: e.clientY,
+    startBox: { ...block.box },
+    wrapper,
+  };
+  window.addEventListener("mousemove", onMoveMove);
+  window.addEventListener("mouseup", onMoveEnd);
+};
+
+const onMoveMove = (e) => {
+  const ms = moveState.value;
+  if (!ms) return;
+  const rect = ms.wrapper.getBoundingClientRect();
+  const dx = ((e.clientX - ms.startX) / rect.width) * 100;
+  const dy = ((e.clientY - ms.startY) / rect.height) * 100;
+  const block = pages.value[ms.pageIndex].blocks.find((b) => b.id === ms.blockId);
+  if (!block) return;
+  block.box.x = Math.min(100 - block.box.width, Math.max(0, ms.startBox.x + dx));
+  block.box.y = Math.min(100 - block.box.height, Math.max(0, ms.startBox.y + dy));
+};
+
+const onMoveEnd = () => {
+  moveState.value = null;
+  window.removeEventListener("mousemove", onMoveMove);
+  window.removeEventListener("mouseup", onMoveEnd);
 };
 
 const removeBox = (pageIndex, blockId) => {
@@ -177,6 +316,7 @@ const transcribeBubbles = async (pageIndex) => {
       if (block) block.text = trans.text;
     });
 
+    page.blocks = sortBlocksByPosition(page.blocks);
     page.status = "ready";
     toaster.success("Tekst gotowy do reżyserii!");
   } catch (error) {
@@ -331,6 +471,65 @@ const pollTaskStatus = async (taskId, pageIndex) => {
     toaster.error("Błąd komunikacji z serwerem.");
   }
 };
+
+// --- STEROWANIE ZBIORCZE DLA WSZYSTKICH STRON ---
+const detectAllBubbles = async () => {
+  if (isBulkRunning.value) return;
+  const targets = pages.value
+    .map((page, index) => ({ page, index }))
+    .filter(({ page }) => page.status === "idle" && !page.error);
+
+  if (targets.length === 0) {
+    toaster.info("Brak stron gotowych do detekcji dymków.");
+    return;
+  }
+
+  isBulkRunning.value = true;
+  try {
+    for (const { index } of targets) {
+      await detectBubbles(index);
+    }
+    toaster.success(`Detekcja zakończona dla ${targets.length} stron.`);
+  } finally {
+    isBulkRunning.value = false;
+  }
+};
+
+const generateAllAudio = async () => {
+  if (isBulkRunning.value) return;
+  const targets = pages.value
+    .map((page, index) => ({ page, index }))
+    .filter(
+      ({ page }) =>
+        (page.status === "ready" || page.status === "done") &&
+        page.blocks.some((b) => b.text.trim() !== ""),
+    );
+
+  if (targets.length === 0) {
+    toaster.info("Brak stron z tekstem gotowym do wygenerowania dubbingu.");
+    return;
+  }
+
+  isBulkRunning.value = true;
+  try {
+    for (const { index } of targets) {
+      await generateAudioForPage(index);
+    }
+    toaster.success(`Generowanie dubbingu zakończone dla ${targets.length} stron.`);
+  } finally {
+    isBulkRunning.value = false;
+  }
+};
+
+onBeforeUnmount(() => {
+  window.removeEventListener("mousemove", onResizeMove);
+  window.removeEventListener("mouseup", onResizeEnd);
+  window.removeEventListener("mousemove", onMoveMove);
+  window.removeEventListener("mouseup", onMoveEnd);
+  pages.value.forEach((p) => {
+    if (p.url) URL.revokeObjectURL(p.url);
+  });
+});
 </script>
 
 <template>
@@ -362,21 +561,56 @@ const pollTaskStatus = async (taskId, pageIndex) => {
             hidden
           />
         </div>
+
+        <div class="bulk-actions" v-if="pages.length > 0">
+          <button
+            class="nav-btn action-btn"
+            :disabled="isBulkRunning"
+            title="Wykryj dymki na wszystkich stronach"
+            @click="detectAllBubbles"
+          >
+            🔍 ZNAJDŹ WSZYSTKIE
+          </button>
+          <button
+            class="nav-btn play-btn"
+            :disabled="isBulkRunning"
+            title="Wygeneruj dubbing dla wszystkich stron"
+            @click="generateAllAudio"
+          >
+            🎙️ GENERUJ WSZYSTKIE
+          </button>
+        </div>
       </div>
     </div>
 
     <div class="pages-scroll-container">
       <div v-if="pages.length === 0" class="empty-state">
         <p>Wgraj zdjęcie komiksu, aby rozpocząć!</p>
+        <p class="empty-hint">
+          Obsługuje pojedyncze strony oraz długie paski (long strip). Wysokie
+          obrazy przewijasz wewnątrz karty — OCR zawsze działa na oryginale.
+        </p>
       </div>
 
       <div class="page-card" v-for="(page, pageIdx) in pages" :key="page.id">
         <div class="page-card-header">
-          <h3>Edytor Strony ({{ page.blocks.length }} kwestii)</h3>
+          <div class="page-title-block">
+            <h3>
+              Strona {{ pageIdx + 1 }}
+              <span class="page-status-badge" :class="page.status">
+                {{ statusLabel(page.status) }}
+              </span>
+            </h3>
+            <p class="page-meta" v-if="page.info">
+              {{ page.info }}
+            </p>
+          </div>
+
           <div class="page-actions">
             <button
               v-if="page.status === 'idle'"
               class="nav-btn action-btn"
+              :disabled="isBulkRunning"
               @click="detectBubbles(pageIdx)"
             >
               1. ZNAJDŹ DYMKI (AI)
@@ -385,6 +619,7 @@ const pollTaskStatus = async (taskId, pageIndex) => {
             <button
               v-if="page.status === 'idle'"
               class="nav-btn action-btn"
+              :disabled="isBulkRunning"
               @click="startManualMode(pageIdx)"
             >
               LUB RYSUJ RĘCZNIE
@@ -393,221 +628,235 @@ const pollTaskStatus = async (taskId, pageIndex) => {
             <button
               v-if="page.status === 'review_boxes'"
               class="nav-btn action-btn highlight"
+              :disabled="isBulkRunning"
               @click="transcribeBubbles(pageIdx)"
             >
               2. ZATWIERDŹ I CZYTAJ TEKST
             </button>
+
             <button
               v-if="page.status === 'ready' || page.status === 'done'"
               class="nav-btn play-btn"
+              :disabled="isBulkRunning"
               @click="generateAudioForPage(pageIdx)"
             >
               3. 🎙️ GENERUJ DUBBING
             </button>
+
             <button
               class="nav-btn delete-btn"
+              :disabled="isBulkRunning"
               title="Usuń stronę"
-              @click="pages.splice(pageIdx, 1)"
+              @click="removePage(pageIdx)"
             >
               ✖
             </button>
           </div>
         </div>
 
-        <div class="manga-workspace">
-          <div
-            class="script-panel"
-            :class="{ 'no-select': isDragging }"
-            v-if="page.status === 'ready' || page.status === 'done'"
-          >
-            <p class="panel-desc">
-              Ustal kolejność czytania klikając w strzałki, wpisując numer lub
-              chwytając za ⠿.
-            </p>
+        <div v-if="page.status === 'loading'" class="page-message">
+          <div class="spinner"></div>
+          <p>Wczytywanie obrazu...</p>
+        </div>
 
-            <draggable
-              :model-value="page.blocks"
-              @update:model-value="
-                (newBlocks) => onBlocksReorder(pageIdx, newBlocks)
-              "
-              tag="div"
-              :class="{ 'is-dragging': isDragging }"
-              item-key="id"
-              handle=".drag-handle"
-              :animation="200"
-              :force-fallback="true"
-              @start="isDragging = true"
-              @end="isDragging = false"
-            >
-              <template #item="{ element: block, index: blockIdx }">
-                <div class="script-item" :key="block.id">
-                  <span
-                    class="drag-handle"
-                    title="Przeciągnij, by zmienić kolejność"
-                    >⠿</span
-                  >
-                  <div class="order-controls">
-                    <div class="move-controls">
-                      <button
-                        class="move-btn"
-                        title="Przesuń wyżej"
-                        :disabled="blockIdx === 0"
-                        @click="moveBlockUp(pageIdx, blockIdx)"
-                      >
-                        ▲
-                      </button>
-                      <button
-                        class="move-btn"
-                        title="Przesuń niżej"
-                        :disabled="blockIdx === page.blocks.length - 1"
-                        @click="moveBlockDown(pageIdx, blockIdx)"
-                      >
-                        ▼
-                      </button>
-                    </div>
+        <div v-else-if="page.error" class="page-message error">
+          <p>⚠️ {{ page.error }}</p>
+          <button class="nav-btn action-btn" @click="removePage(pageIdx)">
+            USUŃ STRONĘ
+          </button>
+        </div>
 
-                    <input
-                      type="number"
-                      class="order-input"
-                      title="Kolejność czytania (wpisz i kliknij poza polem)"
-                      :value="blockIdx + 1"
-                      @change="updateBlockPosition(pageIdx, blockIdx, $event)"
-                      min="1"
-                      :max="page.blocks.length"
-                    />
-                  </div>
+        <template v-else>
+          <div class="manga-workspace">
+            <div class="image-panel-scroll">
+              <div
+                class="image-wrapper"
+                @mousedown="
+                  page.status === 'review_boxes' ? startDraw($event) : null
+                "
+                @mousemove="
+                  page.status === 'review_boxes' ? onDrawMove($event) : null
+                "
+                @mouseup="page.status === 'review_boxes' ? stopDraw(page) : null"
+                @mouseleave="
+                  page.status === 'review_boxes' ? stopDraw(page) : null
+                "
+              >
+                <img :src="page.url" class="manga-image" draggable="false" />
 
-                  <button
-                    class="script-assign-btn"
-                    :class="{ assigned: block.characterId }"
-                    title="Kliknij, by przypisać postać z lewego menu"
-                    @click="assignCharacterToBlock(pageIdx, block.id)"
-                  >
-                    <img
-                      v-if="block.avatar"
-                      :src="getAvatarUrl(block.avatar)"
-                      class="assigned-micro-avatar"
-                    />
-                    <span v-else>+</span>
-                  </button>
+                <div
+                  v-if="tempBox"
+                  class="bounding-box temp-box"
+                  :style="{
+                    left: tempBox.x + '%',
+                    top: tempBox.y + '%',
+                    width: tempBox.width + '%',
+                    height: tempBox.height + '%',
+                  }"
+                ></div>
 
-                  <textarea
-                    v-model="block.text"
-                    class="script-textarea"
-                    placeholder="Tekst..."
-                  ></textarea>
+                <div
+                  v-for="(block, blockIdx) in page.blocks"
+                  :key="block.id"
+                  class="bounding-box"
+                  :class="{
+                    'review-mode': page.status === 'review_boxes',
+                    'ready-mode':
+                      page.status === 'ready' || page.status === 'done',
+                    'assigned-box': block.characterId !== null,
+                  }"
+                  :style="{
+                    left: block.box.x + '%',
+                    top: block.box.y + '%',
+                    width: block.box.width + '%',
+                    height: block.box.height + '%',
+                  }"
+                  @mousedown.stop.prevent="
+                    page.status === 'review_boxes'
+                      ? startMove($event, pageIdx, block.id)
+                      : null
+                  "
+                  @click.stop="
+                    page.status === 'ready' || page.status === 'done'
+                      ? assignCharacterToBlock(pageIdx, block.id)
+                      : null
+                  "
+                >
+                  <div class="box-badge">{{ blockIdx + 1 }}</div>
 
                   <button
-                    class="remove-script-btn"
-                    title="Usuń tę kwestię"
-                    @click="removeBox(pageIdx, block.id)"
+                    v-if="page.status === 'review_boxes'"
+                    class="remove-box-btn"
+                    title="Usuń tę ramkę"
+                    @mousedown.stop
+                    @click.stop="removeBox(pageIdx, block.id)"
                   >
                     ✖
                   </button>
-                </div>
-              </template>
-            </draggable>
-          </div>
 
-          <div
-            class="script-panel instruction-panel"
-            v-if="page.status === 'review_boxes'"
-          >
-            <h4 style="color: var(--col-orange)">TRYB EDYCJI RAMEK</h4>
-            <p>
-              1. <b>Narysuj własną ramkę</b>: Złap i przeciągnij myszką
-              bezpośrednio na zdjęciu mangi po prawej stronie.
-            </p>
-            <p>
-              2. <b>Usuń ramkę</b>: AI znalazło śmieć? Kliknij czerwony [X] na
-              dymku.
-            </p>
-            <p>
-              3. Po sprawdzeniu kliknij przycisk "Zatwierdź i czytaj tekst" u
-              góry.
-            </p>
-          </div>
-
-          <div class="image-panel">
-            <div
-              class="image-wrapper"
-              @mousedown="
-                page.status === 'review_boxes' ? startDraw($event) : null
-              "
-              @mousemove="
-                page.status === 'review_boxes' ? onDrawMove($event) : null
-              "
-              @mouseup="page.status === 'review_boxes' ? stopDraw(page) : null"
-              @mouseleave="
-                page.status === 'review_boxes' ? stopDraw(page) : null
-              "
-            >
-              <img :src="page.url" class="manga-image" draggable="false" />
-
-              <div
-                v-if="tempBox"
-                class="bounding-box temp-box"
-                :style="{
-                  left: tempBox.x + '%',
-                  top: tempBox.y + '%',
-                  width: tempBox.width + '%',
-                  height: tempBox.height + '%',
-                }"
-              ></div>
-
-              <div
-                v-for="(block, blockIdx) in page.blocks"
-                :key="block.id"
-                class="bounding-box"
-                :class="{
-                  'review-mode': page.status === 'review_boxes',
-                  'ready-mode':
-                    page.status === 'ready' || page.status === 'done',
-                  'assigned-box': block.characterId !== null,
-                }"
-                :style="{
-                  left: block.box.x + '%',
-                  top: block.box.y + '%',
-                  width: block.box.width + '%',
-                  height: block.box.height + '%',
-                }"
-                @click.stop="
-                  page.status === 'ready' || page.status === 'done'
-                    ? assignCharacterToBlock(pageIdx, block.id)
-                    : null
-                "
-              >
-                <div class="box-badge">{{ blockIdx + 1 }}</div>
-
-                <button
-                  v-if="page.status === 'review_boxes'"
-                  class="remove-box-btn"
-                  title="Usuń tę ramkę"
-                  @click.stop="removeBox(pageIdx, block.id)"
-                >
-                  ✖
-                </button>
-
-                <div class="box-avatars">
-                  <div
-                    v-if="
-                      (page.status === 'ready' || page.status === 'done') &&
-                      block.avatar
+                  <span
+                    v-if="page.status === 'review_boxes'"
+                    class="resize-handle"
+                    title="Zmień rozmiar"
+                    @mousedown.stop.prevent="
+                      startResize($event, pageIdx, block.id)
                     "
-                    class="box-avatar-indicator"
-                  >
-                    <img :src="getAvatarUrl(block.avatar)" />
+                  ></span>
+
+                  <div class="box-avatars">
+                    <div
+                      v-if="
+                        (page.status === 'ready' || page.status === 'done') &&
+                        block.avatar
+                      "
+                      class="box-avatar-indicator"
+                    >
+                      <img :src="getAvatarUrl(block.avatar)" />
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
-          </div>
-        </div>
 
-        <div v-if="page.audioUrl" class="page-audio-player">
-          <p class="audio-label">Gotowy Dubbing Strony:</p>
-          <audio :src="page.audioUrl" controls class="result-player"></audio>
-        </div>
+            <div
+              class="script-panel"
+              v-if="page.status === 'ready' || page.status === 'done'"
+            >
+              <p class="panel-desc">
+                Przypisz głos postaci klikając w [ + ] (lub w ramkę na obrazku).
+                Kolejność ustalisz strzałkami, numerem lub przeciągając za ⠿.
+              </p>
+
+              <draggable
+                :model-value="page.blocks"
+                @update:model-value="
+                  (newBlocks) => onBlocksReorder(pageIdx, newBlocks)
+                "
+                tag="div"
+                :class="{ 'is-dragging': isDragging }"
+                item-key="id"
+                handle=".drag-handle"
+                :animation="200"
+                :force-fallback="true"
+                @start="isDragging = true"
+                @end="isDragging = false"
+              >
+                <template #item="{ element: block, index: blockIdx }">
+                  <div class="script-item" :key="block.id">
+                    <span
+                      class="drag-handle"
+                      title="Przeciągnij, by zmienić kolejność"
+                      >⠿</span
+                    >
+                    <div class="order-controls">
+                      <div class="move-controls">
+                        <button
+                          class="move-btn"
+                          title="Przesuń wyżej"
+                          :disabled="blockIdx === 0"
+                          @click="moveBlockUp(pageIdx, blockIdx)"
+                        >
+                          ▲
+                        </button>
+                        <button
+                          class="move-btn"
+                          title="Przesuń niżej"
+                          :disabled="blockIdx === page.blocks.length - 1"
+                          @click="moveBlockDown(pageIdx, blockIdx)"
+                        >
+                          ▼
+                        </button>
+                      </div>
+
+                      <input
+                        type="number"
+                        class="order-input"
+                        title="Kolejność czytania (wpisz i kliknij poza polem)"
+                        :value="blockIdx + 1"
+                        @change="updateBlockPosition(pageIdx, blockIdx, $event)"
+                        min="1"
+                        :max="page.blocks.length"
+                      />
+                    </div>
+
+                    <button
+                      class="script-assign-btn"
+                      :class="{ assigned: block.characterId }"
+                      title="Kliknij, by przypisać postać z lewego menu"
+                      @click="assignCharacterToBlock(pageIdx, block.id)"
+                    >
+                      <img
+                        v-if="block.avatar"
+                        :src="getAvatarUrl(block.avatar)"
+                        class="assigned-micro-avatar"
+                      />
+                      <span v-else>+</span>
+                    </button>
+
+                    <textarea
+                      v-model="block.text"
+                      class="script-textarea"
+                      placeholder="Tekst..."
+                    ></textarea>
+
+                    <button
+                      class="remove-script-btn"
+                      title="Usuń tę kwestię"
+                      @click="removeBox(pageIdx, block.id)"
+                    >
+                      ✖
+                    </button>
+                  </div>
+                </template>
+              </draggable>
+            </div>
+          </div>
+
+          <div v-if="page.audioUrl" class="page-audio-player">
+            <p class="audio-label">Gotowy Dubbing Strony:</p>
+            <audio :src="page.audioUrl" controls class="result-player"></audio>
+          </div>
+        </template>
       </div>
     </div>
   </div>
@@ -642,7 +891,17 @@ const pollTaskStatus = async (taskId, pageIndex) => {
   display: flex;
   align-items: center;
   gap: 20px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
+
+.bulk-actions {
+  display: flex;
+  gap: 10px;
+  padding-left: 20px;
+  border-left: 2px solid var(--col-brown);
+}
+
 .lang-switch {
   display: flex;
   align-items: center;
@@ -665,9 +924,10 @@ const pollTaskStatus = async (taskId, pageIndex) => {
 .pages-scroll-container {
   flex: 1;
   overflow-y: auto;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 30px;
+  align-items: start;
   padding-right: 10px;
 }
 .pages-scroll-container::-webkit-scrollbar {
@@ -678,12 +938,24 @@ const pollTaskStatus = async (taskId, pageIndex) => {
   border-radius: 10px;
 }
 
+@media (max-width: 1350px) {
+  .pages-scroll-container {
+    grid-template-columns: 1fr;
+  }
+}
+
 .empty-state {
   margin: auto;
   font-family: var(--font-breite);
   color: var(--col-brown);
   font-size: 1.2rem;
   opacity: 0.6;
+  text-align: center;
+}
+
+.empty-hint {
+  font-size: 0.9rem;
+  opacity: 0.8;
 }
 
 .page-card {
@@ -701,16 +973,85 @@ const pollTaskStatus = async (taskId, pageIndex) => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 15px;
+  flex-wrap: wrap;
 }
-.page-card-header h3 {
+
+.page-title-block h3 {
   font-family: var(--font-bitroad);
   color: var(--col-brown);
   margin: 0;
   font-size: 1.3rem;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
+
+.page-meta {
+  margin: 4px 0 0;
+  font-family: var(--font-breite);
+  font-size: 0.85rem;
+  color: var(--col-brown);
+  opacity: 0.8;
+}
+
+.page-status-badge {
+  font-size: 0.7rem;
+  padding: 2px 10px;
+  border-radius: 20px;
+  font-weight: bold;
+  background-color: var(--col-light);
+  border: 2px solid var(--col-brown);
+  color: var(--col-brown);
+  white-space: nowrap;
+}
+
+.page-status-badge.loading,
+.page-status-badge.detecting,
+.page-status-badge.transcribing,
+.page-status-badge.generating {
+  background-color: var(--col-orange);
+  border-color: var(--col-orange);
+  color: var(--col-light);
+  animation: badge-pulse 1.2s infinite ease-in-out;
+}
+
+.page-status-badge.review_boxes {
+  border-color: var(--col-orange);
+  color: var(--col-orange);
+}
+
+.page-status-badge.ready {
+  border-color: var(--col-brown);
+}
+
+.page-status-badge.done {
+  background-color: #2e7d32;
+  border-color: #2e7d32;
+  color: var(--col-light);
+}
+
+.page-status-badge.error {
+  background-color: #d32f2f;
+  border-color: #d32f2f;
+  color: var(--col-light);
+}
+
+@keyframes badge-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
 .page-actions {
   display: flex;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
 .nav-btn {
@@ -756,19 +1097,68 @@ const pollTaskStatus = async (taskId, pageIndex) => {
   transform: scale(1.2);
 }
 
+.nav-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.nav-btn:disabled:hover {
+  background-color: var(--col-light);
+  color: var(--col-brown);
+}
+.play-btn:disabled:hover {
+  background-color: var(--col-dark);
+  border-color: var(--col-dark);
+  color: var(--col-light);
+}
+
+.page-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 30px;
+  font-family: var(--font-breite);
+  color: var(--col-brown);
+  background-color: var(--col-light);
+  border: 2px dashed var(--col-brown);
+  border-radius: 10px;
+  text-align: center;
+}
+
+.page-message.error {
+  color: #d32f2f;
+  border-color: #d32f2f;
+}
+
+.spinner {
+  width: 34px;
+  height: 34px;
+  border: 4px solid var(--col-lbrown);
+  border-top-color: var(--col-orange);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .manga-workspace {
   display: flex;
+  flex-direction: column;
   gap: 20px;
-  align-items: flex-start;
+  align-items: stretch;
 }
 
 .script-panel {
-  flex: 1;
+  width: 100%;
+  max-height: 420px;
   background-color: var(--col-light);
   border: 2px solid var(--col-brown);
   border-radius: 8px;
   padding: 15px;
-  max-height: 800px;
   overflow-y: auto;
 }
 .script-panel::-webkit-scrollbar {
@@ -787,23 +1177,6 @@ const pollTaskStatus = async (taskId, pageIndex) => {
   margin-bottom: 15px;
   text-align: center;
 }
-.instruction-panel {
-  font-family: var(--font-breite);
-  font-size: 1rem;
-  color: var(--col-dark);
-  line-height: 1.6;
-  padding: 30px;
-}
-
-.script-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.list-move {
-  transition: transform 0.3s ease;
-}
 
 .script-item {
   display: flex;
@@ -818,7 +1191,6 @@ const pollTaskStatus = async (taskId, pageIndex) => {
     background-color 0.2s;
 }
 
-/* KONTROLKI KOLEJNOŚCI */
 .order-controls {
   display: flex;
   align-items: center;
@@ -932,7 +1304,6 @@ const pollTaskStatus = async (taskId, pageIndex) => {
   border-color: var(--col-orange);
 }
 
-/* NOWY PRZYCISK USUWANIA Z LISTY */
 .remove-script-btn {
   background: transparent;
   border: none;
@@ -946,20 +1317,26 @@ const pollTaskStatus = async (taskId, pageIndex) => {
   transform: scale(1.2);
 }
 
-.image-panel {
-  flex: 1.5;
-  display: flex;
-  justify-content: center;
+.image-panel-scroll {
+  width: 100%;
+  max-height: calc(100vh - 420px);
+  overflow-y: auto;
+  border: 3px solid var(--col-brown);
+  border-radius: 8px;
+  background-color: #fff;
+}
+.image-panel-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+.image-panel-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--col-brown);
+  border-radius: 10px;
 }
 
 .image-wrapper {
   position: relative;
   width: 100%;
-  max-width: 650px;
-  border: 3px solid var(--col-brown);
-  background-color: #fff;
-  border-radius: 8px;
-  overflow: visible;
+  min-height: 200px;
   user-select: none;
 }
 .image-wrapper::after {
@@ -1001,6 +1378,7 @@ const pollTaskStatus = async (taskId, pageIndex) => {
 .bounding-box.review-mode {
   border: 2px dashed rgba(211, 47, 47, 0.8);
   pointer-events: auto;
+  cursor: move;
   background-color: rgba(211, 47, 47, 0.1);
 }
 .bounding-box.review-mode:hover {
@@ -1052,6 +1430,22 @@ const pollTaskStatus = async (taskId, pageIndex) => {
 .remove-box-btn:hover {
   transform: scale(1.1);
   background-color: red;
+}
+
+.resize-handle {
+  position: absolute;
+  right: -6px;
+  bottom: -6px;
+  width: 14px;
+  height: 14px;
+  background-color: var(--col-orange);
+  border: 2px solid #fff;
+  border-radius: 3px;
+  cursor: nwse-resize;
+  z-index: 6;
+}
+.resize-handle:hover {
+  transform: scale(1.15);
 }
 
 .box-avatars {
