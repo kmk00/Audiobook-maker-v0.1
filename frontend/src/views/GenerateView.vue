@@ -221,6 +221,49 @@ const getAvatarUrl = (char) => {
   return url;
 };
 
+const previewAudio = new Audio();
+const playingPreviewId = ref(null);
+
+previewAudio.addEventListener("ended", () => {
+  playingPreviewId.value = null;
+});
+
+previewAudio.addEventListener("error", () => {
+  if (playingPreviewId.value !== null) {
+    toaster.error("Nie udało się odtworzyć podglądu głosu.");
+    playingPreviewId.value = null;
+  }
+});
+
+const getPreviewUrl = (char) => {
+  if (!char.preview_path) return null;
+  const fixedPath = char.preview_path.replace(
+    "characters/",
+    "static_characters/",
+  );
+  return `http://127.0.0.1:8000/${fixedPath}`;
+};
+
+const toggleVoicePreview = (char) => {
+  const url = getPreviewUrl(char);
+  if (!url) {
+    toaster.info("Ta postać nie ma zapisanego podglądu głosu.");
+    return;
+  }
+
+  if (playingPreviewId.value === char.id) {
+    previewAudio.pause();
+    previewAudio.currentTime = 0;
+    playingPreviewId.value = null;
+    return;
+  }
+
+  previewAudio.pause();
+  previewAudio.src = url;
+  previewAudio.play();
+  playingPreviewId.value = char.id;
+};
+
 const editAvatarUrl = computed(() => {
   if (editAvatarFile.value) {
     return URL.createObjectURL(editAvatarFile.value);
@@ -276,6 +319,7 @@ const displayCharacterName = computed(() => {
                 active: activeCharacter && activeCharacter.id === char.id,
                 'delete-mode': isDeleteMode,
                 'edit-mode': isEditMode,
+                previewing: playingPreviewId === char.id,
               }"
               @click="handleCharacterClick(char)"
               @mouseover="hoveredCharacter = char"
@@ -287,6 +331,20 @@ const displayCharacterName = computed(() => {
               <div class="avatar-inner">
                 <img :src="getAvatarUrl(char)" :alt="char.name" />
               </div>
+
+              <button
+                v-if="getPreviewUrl(char)"
+                class="voice-preview-btn"
+                :class="{ playing: playingPreviewId === char.id }"
+                :title="
+                  playingPreviewId === char.id
+                    ? 'Zatrzymaj podgląd głosu'
+                    : 'Odtwórz podgląd głosu'
+                "
+                @click.stop="toggleVoicePreview(char)"
+              >
+                {{ playingPreviewId === char.id ? "❚❚" : "▶" }}
+              </button>
             </div>
           </div>
         </div>
@@ -549,6 +607,60 @@ const displayCharacterName = computed(() => {
   height: 100%;
   transform: rotate(-45deg) scale(1.4);
   object-fit: cover;
+}
+
+.diamond-avatar.previewing .avatar-inner {
+  border-color: var(--col-orange);
+  box-shadow: 0 0 15px var(--col-orange);
+}
+.diamond-avatar.previewing .frame-1,
+.diamond-avatar.previewing .frame-2 {
+  border-color: var(--col-orange);
+}
+
+.voice-preview-btn {
+  position: absolute;
+  bottom: 2px;
+  right: 2px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2px solid var(--col-brown);
+  background-color: var(--col-light);
+  color: var(--col-brown);
+  cursor: pointer;
+  z-index: 5;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  font-size: 0.75rem;
+  font-weight: bold;
+  padding: 0;
+  line-height: 1;
+  transition: all 0.2s;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+.voice-preview-btn:hover {
+  background-color: var(--col-orange);
+  color: var(--col-light);
+  transform: scale(1.1);
+}
+
+.voice-preview-btn.playing {
+  background-color: var(--col-orange);
+  color: var(--col-light);
+  animation: preview-pulse 1s infinite;
+}
+
+@keyframes preview-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 152, 0, 0.6);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(255, 152, 0, 0);
+  }
 }
 
 .hovered-character-name {
