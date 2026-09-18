@@ -161,66 +161,118 @@ async def detect_bubbles_endpoint(file: UploadFile = File(...), language: str = 
 
     img_height, img_width, _ = img_cv.shape
     reader = get_easyocr_en() if language == "en" else get_easyocr_ja()
-    
+
+    min_prob = 0.05 if language == "en" else 0.03
     results = reader.readtext(img_cv, paragraph=False)
-    mask = np.zeros((img_height, img_width), dtype=np.uint8)
-    
-    pad_x = int(img_width * 0.025) if language == "ja" else int(img_width * 0.04)
-    pad_y = int(img_height * 0.04) if language == "ja" else int(img_height * 0.025)
-    
-    valid_boxes = []
+
+    # 1. Wyciągamy sensowne ramki tekstu (EasyOCR zwraca też sporo śmieci)
+    boxes = []
     for (bbox, text, prob) in results:
-        if prob < 0.02: continue 
-        
+        if prob < min_prob:
+            continue
+        if not text or not text.strip():
+            continue
         (tl, tr, br, bl) = bbox
         x_min = int(min(tl[0], bl[0]))
         y_min = int(min(tl[1], tr[1]))
         x_max = int(max(tr[0], br[0]))
         y_max = int(max(br[1], bl[1]))
-        
-        valid_boxes.append({"coords": (x_min, y_min, x_max, y_max)})
-        cv2.rectangle(mask, 
-                      (max(0, x_min - pad_x), max(0, y_min - pad_y)), 
-                      (min(img_width, x_max + pad_x), min(img_height, y_max + pad_y)), 
-                      255, -1)
-
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    
-    blocks = []
-    for cnt in contours:
-        cx, cy, cw, ch = cv2.boundingRect(cnt)
-        
-        cluster_boxes = []
-        for box_data in valid_boxes:
-            vx_min, vy_min, vx_max, vy_max = box_data["coords"]
-            center_x = (vx_min + vx_max) // 2
-            center_y = (vy_min + vy_max) // 2
-            
-            if cx <= center_x <= cx + cw and cy <= center_y <= cy + ch:
-                cluster_boxes.append((vx_min, vy_min, vx_max, vy_max))
-                
-        if not cluster_boxes:
+        if (x_max - x_min) < 4 or (y_max - y_min) < 4:
             continue
-            
-        margin = 15 
-        final_x_min = max(0, min([b[0] for b in cluster_boxes]) - margin)
-        final_y_min = max(0, min([b[1] for b in cluster_boxes]) - margin)
-        final_x_max = min(img_width, max([b[2] for b in cluster_boxes]) + margin)
-        final_y_max = min(img_height, max([b[3] for b in cluster_boxes]) + margin)
-        
+        boxes.append((x_min, y_min, x_max, y_max))
+
+    if not boxes:
+        return {"status": "success", "blocks": []}
+
+    # 2. Progi łączenia zależne od rozmiaru tekstu (a nie % całego obrazu).
+    #    W obrębie jednego dymka odstępy między liniami są rzędu wysokości
+    #    tekstu; między dymkami zwykle większe. Dzięki temu nie sklejamy
+    #    sąsiednich dymków ani nie wciągamy obcego tekstu do ramki.
+    heights = [b[3] - b[1] for b in boxes]
+    median_h = float(np.median(heights)) or 1.0
+    gap_y = median_h * 0.85   # pionowo: linie tego samego dymka
+    gap_x = median_h * 0.5    # poziomo: tylko słowa jednej linii
+
+    def _x_gap(a, b):
+        if a[2] <= b[0]:
+            return b[0] - a[2]
+        if b[2] <= a[0]:
+            return a[0] - b[2]
+        return 0
+
+    def _y_gap(a, b):
+        if a[3] <= b[1]:
+            return b[1] - a[3]
+        if b[3] <= a[1]:
+            return a[1] - b[3]
+        return 0
+
+    def _v_overlap(a, b):
+        inter = min(a[3], b[3]) - max(a[1], b[1])
+        mh = min(a[3] - a[1], b[3] - b[1])
+        return inter / mh if mh > 0 else 0.0
+
+    def _h_overlap(a, b):
+        inter = min(a[2], b[2]) - max(a[0], b[0])
+        mw = min(a[2] - a[0], b[2] - b[0])
+        return inter / mw if mw > 0 else 0.0
+
+    # 3. Klastrowanie (union-find):
+    #    - ta sama linia (duży pionowy overlap + mały poziomy odstęp) -> słowa,
+    #    - ten sam dymek (duży poziomy overlap + mały pionowy odstęp) -> linie.
+    n = len(boxes)
+    parent = list(range(n))
+
+    def _find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _union(i, j):
+        ri, rj = _find(i), _find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = boxes[i], boxes[j]
+            same_line = _v_overlap(a, b) > 0.5 and _x_gap(a, b) <= gap_x
+            same_bubble = _h_overlap(a, b) > 0.3 and _y_gap(a, b) <= gap_y
+            if same_line or same_bubble:
+                _union(i, j)
+
+    clusters: dict = {}
+    for i in range(n):
+        root = _find(i)
+        clusters.setdefault(root, []).append(boxes[i])
+
+    # 4. Finalne ramki dymków
+    margin = max(4, int(median_h * 0.15))
+    blocks = []
+    for cluster in clusters.values():
+        xs = [b[0] for b in cluster]
+        ys = [b[1] for b in cluster]
+        xe = [b[2] for b in cluster]
+        ye = [b[3] for b in cluster]
+        final_x_min = max(0, min(xs) - margin)
+        final_y_min = max(0, min(ys) - margin)
+        final_x_max = min(img_width, max(xe) + margin)
+        final_y_max = min(img_height, max(ye) + margin)
+
         blocks.append({
-            "id": f"box_{len(blocks)}", # Unikalne ID do śledzenia we frontendzie
+            "id": f"box_{len(blocks)}",  # Unikalne ID do śledzenia we frontendzie
             "box": {
                 "x": (final_x_min / img_width) * 100,
                 "y": (final_y_min / img_height) * 100,
                 "width": ((final_x_max - final_x_min) / img_width) * 100,
-                "height": ((final_y_max - final_y_min) / img_height) * 100
+                "height": ((final_y_max - final_y_min) / img_height) * 100,
             }
         })
-        
+
     # Sortowanie z góry na dół, od prawej do lewej (klasyczny japoński format)
     blocks = sorted(blocks, key=lambda b: (b["box"]["y"], -b["box"]["x"]))
-    
+
     return {"status": "success", "blocks": blocks}
 
 @router.post("/transcribe-bubbles")

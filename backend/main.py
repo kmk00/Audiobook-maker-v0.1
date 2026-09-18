@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from db.database import Base, engine
 
 from db import models
-from api import characters, tts, audiobook_utils, davinci, audiobooks
+from api import characters, tts, audiobook_utils, davinci, audiobooks, emotions
 from utils.lifespan_utils import clear_temp_directory
 Base.metadata.create_all(bind=engine)
 
@@ -50,6 +50,7 @@ app.include_router(tts.router)
 app.include_router(audiobook_utils.router)
 app.include_router(davinci.router)
 app.include_router(audiobooks.router)
+app.include_router(emotions.router)
 
 @app.get("/")
 async def root():

@@ -39,30 +39,38 @@ const sortBlocksByPosition = (blocks) => {
   });
 };
 
-const loadImage = (url) =>
+const loadImage = (url, timeoutMs = 10000) =>
   new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Błąd dekodowania obrazu"));
+    const timer = setTimeout(() => {
+      img.src = "";
+      reject(new Error("timeout"));
+    }, timeoutMs);
+    img.onload = () => {
+      clearTimeout(timer);
+      resolve(img);
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error("decode-error"));
+    };
     img.src = url;
   });
 
 const preparePagePreview = async (page) => {
-  const objectUrl = URL.createObjectURL(page.file);
   try {
-    const img = await loadImage(objectUrl);
+    const img = await loadImage(page.url);
     page.info = `${img.naturalWidth} × ${img.naturalHeight}`;
-    page.url = objectUrl;
-    page.status = "idle";
   } catch (error) {
-    URL.revokeObjectURL(objectUrl);
-    page.status = "error";
-    page.error =
-      "Nie udało się wczytać obrazu. Sprawdź, czy plik nie jest uszkodzony i czy format jest obsługiwany przez przeglądarkę.";
+    // timeout -> nie blokujemy podglądu (przeglądarka i tak spróbuje wyświetlić)
+    if (error.message === "decode-error") {
+      page.error =
+        "Nie udało się odczytać obrazu. Sprawdź format pliku lub czy plik nie jest uszkodzony.";
+    }
   }
 };
 
-const handleFileUpload = async (event) => {
+const handleFileUpload = (event) => {
   const files = event.target.files;
   if (!files.length) return;
 
@@ -71,15 +79,15 @@ const handleFileUpload = async (event) => {
     const page = {
       id: Date.now() + Math.random(),
       file: file,
-      url: null,
+      url: URL.createObjectURL(file),
       blocks: [],
       audioUrl: null,
-      status: "loading",
+      status: "idle",
       info: "",
       error: null,
     };
     pages.value.push(page);
-    await preparePagePreview(page);
+    preparePagePreview(page);
   }
   event.target.value = "";
 };
@@ -121,6 +129,8 @@ const detectBubbles = async (pageIndex) => {
         characterId: null,
         characterName: "Nieprzypisany",
         avatar: null,
+        voiceDirection: "",
+        emotion: "",
       })),
     );
 
@@ -186,6 +196,8 @@ const stopDraw = (page) => {
       characterId: null,
       characterName: "Nieprzypisany",
       avatar: null,
+      voiceDirection: "",
+      emotion: "",
     });
     page.blocks = sortBlocksByPosition(page.blocks);
   }
@@ -194,20 +206,28 @@ const stopDraw = (page) => {
 
 // --- ZMIANA ROZMIARU RAMEK (także tych z detekcji AI) ---
 const resizeState = ref(null);
+const MIN_BOX_PX = 10;
 
-const startResize = (e, pageIndex, blockId) => {
+const startResize = (e, pageIndex, blockId, corner) => {
   e.stopPropagation();
   e.preventDefault();
   const wrapper = e.currentTarget.closest(".image-wrapper");
   const block = pages.value[pageIndex].blocks.find((b) => b.id === blockId);
   if (!wrapper || !block) return;
+  const rect = wrapper.getBoundingClientRect();
   resizeState.value = {
     pageIndex,
     blockId,
+    corner,
     startX: e.clientX,
     startY: e.clientY,
-    startBox: { ...block.box },
     wrapper,
+    px: {
+      left: (block.box.x / 100) * rect.width,
+      top: (block.box.y / 100) * rect.height,
+      width: (block.box.width / 100) * rect.width,
+      height: (block.box.height / 100) * rect.height,
+    },
   };
   window.addEventListener("mousemove", onResizeMove);
   window.addEventListener("mouseup", onResizeEnd);
@@ -217,14 +237,41 @@ const onResizeMove = (e) => {
   const rs = resizeState.value;
   if (!rs) return;
   const rect = rs.wrapper.getBoundingClientRect();
-  const dx = ((e.clientX - rs.startX) / rect.width) * 100;
-  const dy = ((e.clientY - rs.startY) / rect.height) * 100;
-  const maxW = 100 - rs.startBox.x;
-  const maxH = 100 - rs.startBox.y;
+  const dx = e.clientX - rs.startX;
+  const dy = e.clientY - rs.startY;
+
+  const px = rs.px;
+  const right = px.left + px.width;
+  const bottom = px.top + px.height;
+
+  let left = px.left;
+  let top = px.top;
+  let width = px.width;
+  let height = px.height;
+  const c = rs.corner;
+
+  // Pozioma zmiana prawej / lewej krawędzi
+  if (c === "br" || c === "tr") {
+    width = Math.min(Math.max(MIN_BOX_PX, px.width + dx), rect.width - left);
+  } else if (c === "bl" || c === "tl") {
+    left = Math.min(Math.max(0, px.left + dx), right - MIN_BOX_PX);
+    width = right - left;
+  }
+
+  // Pionowa zmiana dolnej / górnej krawędzi
+  if (c === "br" || c === "bl") {
+    height = Math.min(Math.max(MIN_BOX_PX, px.height + dy), rect.height - top);
+  } else if (c === "tr" || c === "tl") {
+    top = Math.min(Math.max(0, px.top + dy), bottom - MIN_BOX_PX);
+    height = bottom - top;
+  }
+
   const block = pages.value[rs.pageIndex].blocks.find((b) => b.id === rs.blockId);
   if (!block) return;
-  block.box.width = Math.min(maxW, Math.max(2, rs.startBox.width + dx));
-  block.box.height = Math.min(maxH, Math.max(2, rs.startBox.height + dy));
+  block.box.x = (left / rect.width) * 100;
+  block.box.y = (top / rect.height) * 100;
+  block.box.width = (width / rect.width) * 100;
+  block.box.height = (height / rect.height) * 100;
 };
 
 const onResizeEnd = () => {
@@ -277,6 +324,19 @@ const removeBox = (pageIndex, blockId) => {
   const index = page.blocks.findIndex((b) => b.id === blockId);
   if (index > -1) {
     page.blocks.splice(index, 1);
+  }
+};
+
+const onBoxClick = (event, pageIndex, blockId) => {
+  const page = pages.value[pageIndex];
+  if (!page) return;
+  if (page.status === "review_boxes") {
+    // Shift + klik usuwa ramkę (szybkie czyszczenie)
+    if (event.shiftKey) removeBox(pageIndex, blockId);
+    return;
+  }
+  if (page.status === "ready" || page.status === "done") {
+    assignCharacterToBlock(pageIndex, blockId);
   }
 };
 
@@ -401,6 +461,81 @@ const getAvatarUrl = (path) => {
   return `http://127.0.0.1:8000/${path.replace("characters/", "static_characters/")}`;
 };
 
+// --- DETEKCJA EMOCJI / REŻYSERIA GŁOSU (Ollama) ---
+const analyzingBlockId = ref(null);
+
+const runEmotionAnalysis = async (pageIndex, blockIndex) => {
+  const page = pages.value[pageIndex];
+  const block = page.blocks[blockIndex];
+  const lines = page.blocks.map((b) => ({
+    speaker: b.characterName,
+    text: b.text,
+  }));
+  const res = await fetch("http://127.0.0.1:8000/emotions/analyze", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      lines,
+      target_index: blockIndex,
+      language: ocrLanguage.value,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    throw new Error(err?.detail || "Błąd analizy emocji.");
+  }
+  const data = await res.json();
+  block.voiceDirection = data.direction || "";
+  block.emotion = data.emotion || "";
+};
+
+const analyzeEmotion = async (pageIndex, blockIndex) => {
+  const block = pages.value[pageIndex].blocks[blockIndex];
+  if (!block || !block.text.trim()) {
+    toaster.warning("Ta kwestia nie ma tekstu do analizy.");
+    return;
+  }
+  analyzingBlockId.value = block.id;
+  try {
+    await runEmotionAnalysis(pageIndex, blockIndex);
+  } catch (error) {
+    toaster.error(error.message);
+  } finally {
+    analyzingBlockId.value = null;
+  }
+};
+
+const analyzeAllEmotions = async (pageIndex) => {
+  const page = pages.value[pageIndex];
+  const targets = page.blocks
+    .map((block, index) => ({ block, index }))
+    .filter(({ block }) => block.text.trim() !== "");
+  if (targets.length === 0) {
+    toaster.info("Brak kwestii z tekstem do analizy.");
+    return;
+  }
+  isBulkRunning.value = true;
+  let ok = 0;
+  let fail = 0;
+  for (const { index } of targets) {
+    analyzingBlockId.value = page.blocks[index].id;
+    try {
+      await runEmotionAnalysis(pageIndex, index);
+      ok++;
+    } catch (error) {
+      fail++;
+      if (ok === 0 && fail === 1) toaster.error(error.message);
+    }
+  }
+  analyzingBlockId.value = null;
+  isBulkRunning.value = false;
+  if (fail) {
+    toaster.warning(`Wykryto emocje dla ${ok} kwestii, błędy: ${fail}.`);
+  } else {
+    toaster.success(`Wykryto emocje dla ${ok} kwestii.`);
+  }
+};
+
 // --- ETAP 3: GENEROWANIE AUDIO ---
 const generateAudioForPage = async (pageIndex) => {
   const page = pages.value[pageIndex];
@@ -417,7 +552,9 @@ const generateAudioForPage = async (pageIndex) => {
     page_id: page.id,
     blocks: validBlocks.map((block) => ({
       character_id: block.characterId,
-      text: block.text.trim(),
+      text: block.voiceDirection
+        ? `<<${block.voiceDirection}>> ${block.text.trim()}`
+        : block.text.trim(),
     })),
   };
 
@@ -636,6 +773,16 @@ onBeforeUnmount(() => {
 
             <button
               v-if="page.status === 'ready' || page.status === 'done'"
+              class="nav-btn emotion-all-btn"
+              :disabled="isBulkRunning"
+              title="Wykryj emocje dla wszystkich kwestii na tej stronie (Ollama)"
+              @click="analyzeAllEmotions(pageIdx)"
+            >
+              🎭 EMOCJE (AI)
+            </button>
+
+            <button
+              v-if="page.status === 'ready' || page.status === 'done'"
               class="nav-btn play-btn"
               :disabled="isBulkRunning"
               @click="generateAudioForPage(pageIdx)"
@@ -716,18 +863,14 @@ onBeforeUnmount(() => {
                       ? startMove($event, pageIdx, block.id)
                       : null
                   "
-                  @click.stop="
-                    page.status === 'ready' || page.status === 'done'
-                      ? assignCharacterToBlock(pageIdx, block.id)
-                      : null
-                  "
+                  @click.stop="onBoxClick($event, pageIdx, block.id)"
                 >
                   <div class="box-badge">{{ blockIdx + 1 }}</div>
 
                   <button
                     v-if="page.status === 'review_boxes'"
                     class="remove-box-btn"
-                    title="Usuń tę ramkę"
+                    title="Usuń tę ramkę (lub Shift + klik na ramce)"
                     @mousedown.stop
                     @click.stop="removeBox(pageIdx, block.id)"
                   >
@@ -736,10 +879,34 @@ onBeforeUnmount(() => {
 
                   <span
                     v-if="page.status === 'review_boxes'"
-                    class="resize-handle"
+                    class="resize-handle tl"
                     title="Zmień rozmiar"
                     @mousedown.stop.prevent="
-                      startResize($event, pageIdx, block.id)
+                      startResize($event, pageIdx, block.id, 'tl')
+                    "
+                  ></span>
+                  <span
+                    v-if="page.status === 'review_boxes'"
+                    class="resize-handle tr"
+                    title="Zmień rozmiar"
+                    @mousedown.stop.prevent="
+                      startResize($event, pageIdx, block.id, 'tr')
+                    "
+                  ></span>
+                  <span
+                    v-if="page.status === 'review_boxes'"
+                    class="resize-handle bl"
+                    title="Zmień rozmiar"
+                    @mousedown.stop.prevent="
+                      startResize($event, pageIdx, block.id, 'bl')
+                    "
+                  ></span>
+                  <span
+                    v-if="page.status === 'review_boxes'"
+                    class="resize-handle br"
+                    title="Zmień rozmiar"
+                    @mousedown.stop.prevent="
+                      startResize($event, pageIdx, block.id, 'br')
                     "
                   ></span>
 
@@ -783,69 +950,100 @@ onBeforeUnmount(() => {
               >
                 <template #item="{ element: block, index: blockIdx }">
                   <div class="script-item" :key="block.id">
-                    <span
-                      class="drag-handle"
-                      title="Przeciągnij, by zmienić kolejność"
-                      >⠿</span
-                    >
-                    <div class="order-controls">
-                      <div class="move-controls">
-                        <button
-                          class="move-btn"
-                          title="Przesuń wyżej"
-                          :disabled="blockIdx === 0"
-                          @click="moveBlockUp(pageIdx, blockIdx)"
-                        >
-                          ▲
-                        </button>
-                        <button
-                          class="move-btn"
-                          title="Przesuń niżej"
-                          :disabled="blockIdx === page.blocks.length - 1"
-                          @click="moveBlockDown(pageIdx, blockIdx)"
-                        >
-                          ▼
-                        </button>
+                    <div class="script-main">
+                      <span
+                        class="drag-handle"
+                        title="Przeciągnij, by zmienić kolejność"
+                        >⠿</span
+                      >
+                      <div class="order-controls">
+                        <div class="move-controls">
+                          <button
+                            class="move-btn"
+                            title="Przesuń wyżej"
+                            :disabled="blockIdx === 0"
+                            @click="moveBlockUp(pageIdx, blockIdx)"
+                          >
+                            ▲
+                          </button>
+                          <button
+                            class="move-btn"
+                            title="Przesuń niżej"
+                            :disabled="blockIdx === page.blocks.length - 1"
+                            @click="moveBlockDown(pageIdx, blockIdx)"
+                          >
+                            ▼
+                          </button>
+                        </div>
+
+                        <input
+                          type="number"
+                          class="order-input"
+                          title="Kolejność czytania (wpisz i kliknij poza polem)"
+                          :value="blockIdx + 1"
+                          @change="updateBlockPosition(pageIdx, blockIdx, $event)"
+                          min="1"
+                          :max="page.blocks.length"
+                        />
                       </div>
 
-                      <input
-                        type="number"
-                        class="order-input"
-                        title="Kolejność czytania (wpisz i kliknij poza polem)"
-                        :value="blockIdx + 1"
-                        @change="updateBlockPosition(pageIdx, blockIdx, $event)"
-                        min="1"
-                        :max="page.blocks.length"
-                      />
+                      <button
+                        class="script-assign-btn"
+                        :class="{ assigned: block.characterId }"
+                        title="Kliknij, by przypisać postać z lewego menu"
+                        @click="assignCharacterToBlock(pageIdx, block.id)"
+                      >
+                        <img
+                          v-if="block.avatar"
+                          :src="getAvatarUrl(block.avatar)"
+                          class="assigned-micro-avatar"
+                        />
+                        <span v-else>+</span>
+                      </button>
+
+                      <textarea
+                        v-model="block.text"
+                        class="script-textarea"
+                        placeholder="Tekst..."
+                      ></textarea>
+
+                      <button
+                        class="remove-script-btn"
+                        title="Usuń tę kwestię"
+                        @click="removeBox(pageIdx, block.id)"
+                      >
+                        ✖
+                      </button>
                     </div>
 
-                    <button
-                      class="script-assign-btn"
-                      :class="{ assigned: block.characterId }"
-                      title="Kliknij, by przypisać postać z lewego menu"
-                      @click="assignCharacterToBlock(pageIdx, block.id)"
-                    >
-                      <img
-                        v-if="block.avatar"
-                        :src="getAvatarUrl(block.avatar)"
-                        class="assigned-micro-avatar"
+                    <div class="script-direction">
+                      <button
+                        class="emotion-btn"
+                        title="Wykryj emocję dla tej kwestii (Ollama)"
+                        :disabled="analyzingBlockId === block.id"
+                        @click="analyzeEmotion(pageIdx, blockIdx)"
+                      >
+                        {{ analyzingBlockId === block.id ? "…" : "✨" }}
+                      </button>
+                      <input
+                        v-model="block.voiceDirection"
+                        class="direction-input"
+                        placeholder="voice direction, np. speaks softly, worried…"
                       />
-                      <span v-else>+</span>
-                    </button>
-
-                    <textarea
-                      v-model="block.text"
-                      class="script-textarea"
-                      placeholder="Tekst..."
-                    ></textarea>
-
-                    <button
-                      class="remove-script-btn"
-                      title="Usuń tę kwestię"
-                      @click="removeBox(pageIdx, block.id)"
-                    >
-                      ✖
-                    </button>
+                      <span v-if="block.emotion" class="emotion-tag">{{
+                        block.emotion
+                      }}</span>
+                      <span
+                        v-if="block.voiceDirection"
+                        class="direction-clear"
+                        title="Wyczyść kierunek"
+                        @click="
+                          block.voiceDirection = '';
+                          block.emotion = '';
+                        "
+                        >✖</span
+                      >
+                    </div>
                   </div>
                 </template>
               </draggable>
@@ -1086,6 +1284,16 @@ onBeforeUnmount(() => {
   background-color: var(--col-orange);
   border-color: var(--col-orange);
 }
+
+.emotion-all-btn {
+  background-color: var(--col-light);
+  color: var(--col-brown);
+}
+.emotion-all-btn:hover {
+  background-color: var(--col-orange);
+  color: var(--col-light);
+  border-color: var(--col-orange);
+}
 .delete-btn {
   background-color: transparent;
   border: none;
@@ -1180,8 +1388,8 @@ onBeforeUnmount(() => {
 
 .script-item {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  flex-direction: column;
+  gap: 8px;
   background-color: var(--col-lbrown);
   border: 2px solid var(--col-brown);
   padding: 8px;
@@ -1189,6 +1397,79 @@ onBeforeUnmount(() => {
   transition:
     opacity 0.2s,
     background-color 0.2s;
+}
+
+.script-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.script-direction {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 30px;
+}
+
+.emotion-btn {
+  width: 28px;
+  height: 28px;
+  border: 2px solid var(--col-brown);
+  background-color: var(--col-light);
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 0.9rem;
+}
+.emotion-btn:hover:not(:disabled) {
+  background-color: var(--col-orange);
+  border-color: var(--col-orange);
+}
+.emotion-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.direction-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  border: 1px solid var(--col-brown);
+  border-radius: 4px;
+  padding: 0 8px;
+  font-family: var(--font-breite);
+  font-size: 0.85rem;
+  color: var(--col-dark);
+  background-color: #fff;
+}
+.direction-input:focus {
+  outline: none;
+  border-color: var(--col-orange);
+}
+
+.emotion-tag {
+  font-family: var(--font-bitroad);
+  font-size: 0.7rem;
+  font-weight: bold;
+  padding: 2px 8px;
+  border-radius: 12px;
+  background-color: rgba(211, 107, 0, 0.15);
+  border: 1px solid var(--col-orange);
+  color: var(--col-orange);
+  white-space: nowrap;
+}
+
+.direction-clear {
+  color: #d32f2f;
+  cursor: pointer;
+  font-weight: bold;
+  font-size: 0.8rem;
+  padding: 0 4px;
+  flex-shrink: 0;
+}
+.direction-clear:hover {
+  transform: scale(1.2);
 }
 
 .order-controls {
@@ -1411,8 +1692,9 @@ onBeforeUnmount(() => {
 
 .remove-box-btn {
   position: absolute;
-  top: -10px;
-  right: -10px;
+  top: -13px;
+  left: 50%;
+  transform: translateX(-50%);
   background-color: #d32f2f;
   color: white;
   border: none;
@@ -1425,24 +1707,41 @@ onBeforeUnmount(() => {
   justify-content: center;
   align-items: center;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
-  z-index: 5;
+  z-index: 8;
 }
 .remove-box-btn:hover {
-  transform: scale(1.1);
+  transform: translateX(-50%) scale(1.15);
   background-color: red;
 }
 
 .resize-handle {
   position: absolute;
-  right: -6px;
-  bottom: -6px;
   width: 14px;
   height: 14px;
   background-color: var(--col-orange);
   border: 2px solid #fff;
   border-radius: 3px;
-  cursor: nwse-resize;
   z-index: 6;
+}
+.resize-handle.tl {
+  top: -7px;
+  left: -7px;
+  cursor: nwse-resize;
+}
+.resize-handle.tr {
+  top: -7px;
+  right: -7px;
+  cursor: nesw-resize;
+}
+.resize-handle.bl {
+  bottom: -7px;
+  left: -7px;
+  cursor: nesw-resize;
+}
+.resize-handle.br {
+  bottom: -7px;
+  right: -7px;
+  cursor: nwse-resize;
 }
 .resize-handle:hover {
   transform: scale(1.15);

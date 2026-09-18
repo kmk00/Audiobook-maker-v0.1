@@ -24,11 +24,16 @@ services:
     environment:
       - HOME=/app/.cache/home
       - HF_HOME=/app/.cache/huggingface
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - OLLAMA_MODEL=huihui_ai/gemma-4-abliterated:e4b
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command: uvicorn main:app --host 0.0.0.0 --port 8000
     depends_on:
       - worker-omnivoice
       - worker-breeze
       - worker-whisper
+      - ollama
 
   # 4. WORKER OMNIVOICE
   worker-omnivoice:
@@ -95,7 +100,25 @@ services:
               count: 1
               capabilities: [gpu]
     command: python /app/workers/whisper/whisper_worker.py
-    
+
+  # 5. OLLAMA (detekcja emocji) - korzysta z modeli pobranych na hoście (tylko odczyt)
+  ollama:
+    image: ollama/ollama
+    container_name: ab_ollama
+    volumes:
+      - ${OLLAMA_MODELS_DIR:-/usr/share/ollama/.ollama/models}:/root/.ollama/models:ro
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+      - OLLAMA_MODELS=/root/.ollama/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
 volumes:
   sglang_workspace:
   sglang_hf_cache:
