@@ -3,6 +3,7 @@
 Audiobook Maker to lokalny system do tworzenia wielogłosowych audiobooków i dubbingu mangi. Łączy interfejs Vue z API FastAPI, biblioteką postaci i usługami GPU uruchamianymi w kontenerach. Tekst może być syntezowany głosem narratora lub przypisanych postaci, a wynik może zostać uzupełniony o napisy SRT oraz timeline FCPXML dla DaVinci Resolve.
 
 https://www.youtube.com/@audiobooks_ln
+
 https://www.youtube.com/watch?v=a8dmQpLU8J0
 
 ## Najważniejsze możliwości
